@@ -1,16 +1,68 @@
-importScripts("./config.js");
-importScripts("./work/dynamic.config.js");
-importScripts("./work/dynamic.worker.js");
+importScripts("./config.js?v=3");
+importScripts("./work/dynamic.config.js?v=3");
+importScripts("./work/dynamic.worker.js?v=3");
 
 const dynamic = new Dynamic();
 const AUTH_CACHE = "abyss-auth-v1";
 const AUTH_KEY = "abyss-unlocked";
+const AUTH_TTL = 12 * 60 * 60 * 1000;
+const ALLOWED_HOSTS = [
+  "x-network.lol",
+  "kahoot.it",
+  "kahoot.com",
+  "fonts.googleapis.com",
+  "fonts.gstatic.com",
+];
 
 self.dynamic = dynamic;
 
+self.addEventListener("activate", (event) => {
+  event.waitUntil(caches.delete("__dynamic$files"));
+});
+
+function allowedHost(value) {
+  try {
+    const host = new URL(value).hostname.toLowerCase();
+    return ALLOWED_HOSTS.some(
+      (allowed) => host === allowed || host.endsWith("." + allowed)
+    );
+  } catch (_) {
+    return false;
+  }
+}
+
+function requestedTarget(request) {
+  const config = self.__dynamic$config;
+  if (!config) return null;
+
+  const url = new URL(request.url);
+  if (!url.pathname.startsWith(config.prefix)) return null;
+
+  const rest = url.pathname.slice(config.prefix.length);
+  if (rest === "route") return url.searchParams.get("url");
+  if (!rest || rest.startsWith("caches/") || /%2f/i.test(rest)) return null;
+
+  try {
+    return dynamic.url.decode(rest);
+  } catch (_) {
+    return null;
+  }
+}
+
 async function unlocked() {
   const cache = await caches.open(AUTH_CACHE);
-  return Boolean(await cache.match(AUTH_KEY));
+  const response = await cache.match(AUTH_KEY);
+  if (!response) return false;
+
+  try {
+    const state = await response.json();
+    if (state.expires && state.expires > Date.now()) return true;
+  } catch (_) {
+    // Old or malformed state must not keep the gate open.
+  }
+
+  await cache.delete(AUTH_KEY);
+  return false;
 }
 
 async function redirectDynamicAsset(event) {
@@ -58,7 +110,14 @@ self.addEventListener("message", (event) => {
   event.waitUntil(
     caches
       .open(AUTH_CACHE)
-      .then((cache) => cache.put(AUTH_KEY, new Response("1")))
+      .then((cache) =>
+        cache.put(
+          AUTH_KEY,
+          new Response(JSON.stringify({ expires: Date.now() + AUTH_TTL }), {
+            headers: { "content-type": "application/json" },
+          })
+        )
+      )
       .then(() => {
         if (event.source && event.source.postMessage) {
           event.source.postMessage({ type: "abyss-unlocked" });
@@ -71,6 +130,14 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(
     (async function () {
       const config = self.__dynamic$config;
+      const target = requestedTarget(event.request);
+      if (target && /^https?:\/\//i.test(target) && !allowedHost(target)) {
+        return new Response("This proxy is limited to the configured target.", {
+          status: 403,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      }
+
       if (
         config &&
         event.request.mode === "navigate" &&

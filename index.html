@@ -200,8 +200,10 @@
             .register(base + "sw.js", { scope: base + "classes/" })
             .then(activeWorker)
             .then(function (worker) {
-              return new Promise(function (resolve) {
-                var timer = setTimeout(function () { resolve(); }, 2000);
+              return new Promise(function (resolve, reject) {
+                var timer = setTimeout(function () {
+                  reject(new Error("The proxy did not unlock. Try again."));
+                }, 3000);
 
                 function onMessage(event) {
                   if (!event.data || event.data.type !== "abyss-unlocked") return;
