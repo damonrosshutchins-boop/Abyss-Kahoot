@@ -1,6 +1,6 @@
-importScripts("./config.js?v=4");
-importScripts("./work/dynamic.config.js?v=4");
-importScripts("./work/dynamic.worker.js?v=4");
+importScripts("./config.js?v=5");
+importScripts("./work/dynamic.config.js?v=5");
+importScripts("./work/dynamic.worker.js?v=5");
 
 const dynamic = new Dynamic();
 const AUTH_CACHE = "abyss-auth-v1";
@@ -19,6 +19,49 @@ self.dynamic = dynamic;
 self.addEventListener("activate", (event) => {
   event.waitUntil(caches.delete("__dynamic$files"));
 });
+
+function encodeTarget(value) {
+  return encodeURIComponent(
+    value
+      .split("")
+      .map((character, index) =>
+        index % 2
+          ? String.fromCharCode(character.charCodeAt(0) ^ 2)
+          : character
+      )
+      .join("")
+  );
+}
+
+function rewriteTargetHtml(response) {
+  const type = response.headers.get("content-type") || "";
+  if (!type.toLowerCase().includes("text/html")) return response;
+
+  return response.text().then((html) => {
+    if (!/(?:x-network\.lol|kahoot\.it|kahoot\.com)/i.test(html)) {
+      return new Response(html, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+      });
+    }
+
+    const prefix = self.__dynamic$config.prefix;
+    const rewritten = html.replace(
+      /(src|href|action|data)=(["'])(https?:\/\/(?:[^"']*\.)?(?:x-network\.lol|kahoot\.it|kahoot\.com)(?:\/[^"']*)?)\2/gi,
+      (match, attribute, quote, url) =>
+        attribute + "=" + quote + prefix + encodeTarget(url) + quote
+    );
+
+    const headers = new Headers(response.headers);
+    headers.delete("content-length");
+    return new Response(rewritten, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  });
+}
 
 function allowedHost(value) {
   try {
@@ -166,7 +209,8 @@ self.addEventListener("fetch", (event) => {
       if (assetRedirect) return assetRedirect;
 
       if (await dynamic.route(event)) {
-        return await dynamic.fetch(event);
+        const response = await dynamic.fetch(event);
+        return await rewriteTargetHtml(response);
       }
 
       return await fetch(event.request);
