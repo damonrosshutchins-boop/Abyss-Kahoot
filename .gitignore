@@ -1,0 +1,5 @@
+_site/
+work/
+*.map
+.DS_Store
+Thumbs.db
