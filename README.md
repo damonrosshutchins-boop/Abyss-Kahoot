@@ -21,8 +21,19 @@ the static page and proxy assets.
 Push to `main`; `.github/workflows/pages.yml` rebuilds and deploys the Pages
 site. GitHub Pages must be set to **GitHub Actions** as its source.
 
+## Limitations
+
+The outer Kahoot launcher and its game iframe URL are proxied. The launcher is
+itself a client wrapper and some scripts, analytics, or API calls it creates at
+runtime may still load directly from `x-network.lol` or `clients-kahoot.x-network.lol`;
+the proxy only sees requests that pass through its prefix. If those hosts are
+blocked on the current network, the launcher can render while the game itself
+fails to start.
+
 ## Security note
 
 This is a casual access gate, not server-side authentication. Anyone who can
-run JavaScript in the page can bypass a browser-side password check. The
-password hash is not stored in plain text, but it is still in the page source.
+run JavaScript in the page, or write the same Cache Storage entry from the
+browser console, can bypass the gate. The password hash is not stored in plain
+text, but it is still public in the page source. Use a server-side login if the
+content needs real access control.

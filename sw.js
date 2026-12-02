@@ -1,6 +1,6 @@
-importScripts("./config.js?v=3");
-importScripts("./work/dynamic.config.js?v=3");
-importScripts("./work/dynamic.worker.js?v=3");
+importScripts("./config.js?v=4");
+importScripts("./work/dynamic.config.js?v=4");
+importScripts("./work/dynamic.worker.js?v=4");
 
 const dynamic = new Dynamic();
 const AUTH_CACHE = "abyss-auth-v1";
@@ -31,7 +31,7 @@ function allowedHost(value) {
   }
 }
 
-function requestedTarget(request) {
+async function requestedTarget(request) {
   const config = self.__dynamic$config;
   if (!config) return null;
 
@@ -39,7 +39,18 @@ function requestedTarget(request) {
   if (!url.pathname.startsWith(config.prefix)) return null;
 
   const rest = url.pathname.slice(config.prefix.length);
-  if (rest === "route") return url.searchParams.get("url");
+  if (rest === "route") {
+    if (request.method === "GET") return url.searchParams.get("url");
+    if (request.method === "POST") {
+      try {
+        const form = await request.clone().formData();
+        return form.get("url");
+      } catch (_) {
+        return null;
+      }
+    }
+    return null;
+  }
   if (!rest || rest.startsWith("caches/") || /%2f/i.test(rest)) return null;
 
   try {
@@ -130,7 +141,7 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(
     (async function () {
       const config = self.__dynamic$config;
-      const target = requestedTarget(event.request);
+      const target = await requestedTarget(event.request);
       if (target && /^https?:\/\//i.test(target) && !allowedHost(target)) {
         return new Response("This proxy is limited to the configured target.", {
           status: 403,
