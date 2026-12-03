@@ -1,6 +1,6 @@
-importScripts("./config.js?v=5");
-importScripts("./work/dynamic.config.js?v=5");
-importScripts("./work/dynamic.worker.js?v=5");
+importScripts("./config.js?v=6");
+importScripts("./work/dynamic.config.js?v=6");
+importScripts("./work/dynamic.worker.js?v=6");
 
 const dynamic = new Dynamic();
 const AUTH_CACHE = "abyss-auth-v1";
@@ -21,6 +21,24 @@ self.addEventListener("activate", (event) => {
 });
 
 function encodeTarget(value) {
+  const config = self.__dynamic$config || {};
+  const configured = config.encoding;
+  const codecs = self.__dynamic && self.__dynamic.encoding;
+  const codec =
+    configured && typeof configured === "object"
+      ? configured
+      : codecs && codecs[configured || "xor"];
+
+  // Use the proxy's configured codec so the service worker encodes exactly
+  // what its decoder expects, including a non-default encoding.
+  if (codec && typeof codec.encode === "function") {
+    try {
+      return codec.encode(value);
+    } catch (_) {
+      // Fall through to the local xor encoder.
+    }
+  }
+
   return encodeURIComponent(
     value
       .split("")
@@ -33,34 +51,303 @@ function encodeTarget(value) {
   );
 }
 
-function rewriteTargetHtml(response) {
-  const type = response.headers.get("content-type") || "";
-  if (!type.toLowerCase().includes("text/html")) return response;
+function proxiedTarget(value) {
+  return self.__dynamic$config.prefix + encodeTarget(value);
+}
 
-  return response.text().then((html) => {
-    if (!/(?:x-network\.lol|kahoot\.it|kahoot\.com)/i.test(html)) {
-      return new Response(html, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
-      });
+function rewriteTargetValue(value, base) {
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  if (
+    !trimmed ||
+    /^(?:#|\?|data:|blob:|javascript:|mailto:|tel:|about:|chrome-extension:|moz-extension:)/i.test(
+      trimmed
+    )
+  ) {
+    return value;
+  }
+
+  let resolved;
+  try {
+    resolved = new URL(trimmed, base).href;
+  } catch (_) {
+    return value;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(resolved);
+  } catch (_) {
+    return value;
+  }
+
+  // Already local (the proxy prefix, /_b/... and /work/... are deliberately
+  // handled by the proxy itself); never nest them under the prefix again.
+  if (parsed.origin === location.origin) return value;
+  if (!allowedHost(resolved)) return value;
+
+  return proxiedTarget(resolved);
+}
+
+function splitSrcset(value) {
+  const parts = [];
+  let current = "";
+  let state = "start"; // start, url, data, descriptor
+
+  for (let index = 0; index < value.length; index++) {
+    const character = value[index];
+
+    if (state === "start") {
+      current += character;
+      if (!/\s/.test(character)) state = "url";
+      continue;
     }
 
-    const prefix = self.__dynamic$config.prefix;
-    const rewritten = html.replace(
-      /(src|href|action|data)=(["'])(https?:\/\/(?:[^"']*\.)?(?:x-network\.lol|kahoot\.it|kahoot\.com)(?:\/[^"']*)?)\2/gi,
-      (match, attribute, quote, url) =>
-        attribute + "=" + quote + prefix + encodeTarget(url) + quote
-    );
+    if (state === "data") {
+      // A data: URL cannot contain whitespace, so the first whitespace ends
+      // it and starts the descriptor; commas before that are data.
+      current += character;
+      if (/\s/.test(character)) state = "descriptor";
+      continue;
+    }
+
+    if (character === ",") {
+      parts.push(current);
+      current = "";
+      state = "start";
+      continue;
+    }
+
+    current += character;
+
+    if (state === "url") {
+      if (/\s/.test(character)) state = "descriptor";
+      else if (/^\s*data:/i.test(current)) state = "data";
+    }
+  }
+
+  parts.push(current);
+  return parts;
+}
+
+function rewriteSrcset(value, base) {
+  if (typeof value !== "string") return value;
+  return splitSrcset(value)
+    .map((part) => {
+      const trimmed = part.trim();
+      const match = trimmed.match(/^(\S+)([\s\S]*)$/);
+      if (!match) return part;
+      return rewriteTargetValue(match[1], base) + match[2];
+    })
+    .join(", ");
+}
+
+function rewriteCssText(value, base) {
+  if (typeof value !== "string") return value;
+  return value
+    .replace(/url\(\s*(["']?)(.*?)\1\s*\)/gi, (match, quote, url) => {
+      const rewritten = rewriteTargetValue(url, base);
+      return rewritten === url
+        ? match
+        : "url(" + quote + rewritten + quote + ")";
+    })
+    .replace(/@import\s+(["'])(.*?)\1/gi, (match, quote, url) => {
+      const rewritten = rewriteTargetValue(url, base);
+      return rewritten === url
+        ? match
+        : "@import " + quote + rewritten + quote;
+    });
+}
+
+function rewriteHtml(html, target) {
+  const bridge =
+    location.origin +
+    (self.__ABYSS_BASE__ || "/") +
+    "work/abyss-bridge.js?v=6";
+  const encodedTarget = encodeURIComponent(target);
+
+  const rewriteMarkup = (segment) => {
+    if (!segment) return segment;
+    return segment
+      .replace(/<!--[\s\S]*?-->|<(?:"[^"]*"|'[^']*'|[^>"'])*>/g, (tag) => {
+        if (
+          tag.startsWith("<!--") ||
+          tag.startsWith("<!") ||
+          tag.startsWith("<?")
+        ) {
+          return tag;
+        }
+
+        return tag
+          .replace(
+            /\b(src|href|action|data|poster)=(["'])(.*?)\2/gi,
+            (match, attribute, quote, url) =>
+              attribute + "=" + quote + rewriteTargetValue(url, target) + quote
+          )
+          .replace(
+            /\b(srcset|imagesrcset)=(["'])(.*?)\2/gi,
+            (match, attribute, quote, value) =>
+              attribute + "=" + quote + rewriteSrcset(value, target) + quote
+          )
+          .replace(
+            /\bstyle=(["'])(.*?)\1/gi,
+            (match, quote, value) =>
+              "style=" + quote + rewriteCssText(value, target) + quote
+          );
+      })
+      .replace(
+        /<style([^>]*)>([\s\S]*?)<\/style>/gi,
+        (match, attributes, css) =>
+          "<style" + attributes + ">" + rewriteCssText(css, target) + "</style>"
+      );
+  };
+
+  // Leave the body of inline scripts alone: a tag-shaped string or a `<`/`>`
+  // comparison there is not markup. Dynamic's own HTML rewrite has already
+  // handled URLs inside scripts.
+  let rewritten = html
+    .split(/(<script\b(?:"[^"]*"|'[^']*'|[^>"'])*>[\s\S]*?<\/script\s*>)/gi)
+    .map((block) => {
+      if (!/^<script\b/i.test(block)) return rewriteMarkup(block);
+      const opening = block.match(
+        /^<script\b(?:"[^"]*"|'[^']*'|[^>"'])*>/i
+      );
+      const end = opening ? opening[0].length : block.indexOf(">") + 1;
+      return rewriteMarkup(block.slice(0, end)) + block.slice(end);
+    })
+    .join("");
+
+  if (!/data-abyss-bridge/i.test(rewritten)) {
+    const script =
+      '<script src="' +
+      bridge +
+      '" data-target="' +
+      encodedTarget +
+      '" data-prefix="' +
+      self.__dynamic$config.prefix.replace(/"/g, "&quot;") +
+      '" data-abyss-bridge="1"></script>';
+    if (/<head(?:\s[^>]*)?>/i.test(rewritten)) {
+      rewritten = rewritten.replace(/<head(?:\s[^>]*)?>/i, (head) => head + script);
+    } else {
+      rewritten = script + rewritten;
+    }
+  }
+
+  return rewritten;
+}
+
+function rewriteTargetResponse(response, target) {
+  const type = (response.headers.get("content-type") || "").toLowerCase();
+  if (!target || !/^https?:\/\//i.test(target)) return response;
+
+  const isHtml = type.includes("text/html");
+  const isCss = type.includes("text/css");
+  if (!isHtml && !isCss) return response;
+
+  return response.text().then((body) => {
+    const rewritten = isHtml
+      ? rewriteHtml(body, target)
+      : rewriteCssText(body, target);
 
     const headers = new Headers(response.headers);
     headers.delete("content-length");
+    headers.delete("content-encoding");
     return new Response(rewritten, {
       status: response.status,
       statusText: response.statusText,
       headers,
     });
   });
+}
+
+function targetFromProxyUrl(value) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch (_) {
+    return null;
+  }
+  if (url.origin !== location.origin) return null;
+
+  const prefix = self.__dynamic$config.prefix;
+  if (!url.pathname.startsWith(prefix)) return null;
+
+  const relative = url.pathname.slice(prefix.length);
+  if (!relative || relative.startsWith("caches/")) return null;
+  if (relative === "route") return url.searchParams.get("url");
+
+  try {
+    return self.__dynamic.url.decode(url.href);
+  } catch (_) {
+    return null;
+  }
+}
+
+async function referrerTarget(request) {
+  let referrer = request.referrer;
+  if (!referrer && request.clientId) {
+    const client = await self.clients.get(request.clientId);
+    if (client) referrer = client.url;
+  }
+  if (!referrer) return null;
+
+  const target = targetFromProxyUrl(referrer);
+  if (target) return target;
+
+  try {
+    return allowedHost(referrer) ? referrer : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function redirectRelativeTarget(event) {
+  const url = new URL(event.request.url);
+  if (url.origin !== location.origin) return null;
+
+  const config = self.__dynamic$config;
+  if (!config) return null;
+
+  const base = self.__ABYSS_BASE__ || "/";
+  const path = url.pathname;
+  if (path.startsWith(config.prefix)) return null;
+  if (path.startsWith(base + "work/")) return null;
+  if (
+    path === base + "sw.js" ||
+    path === base + "config.js" ||
+    path === base + "index.html" ||
+    path === base + "404.html" ||
+    path === base + ".nojekyll"
+  ) {
+    return null;
+  }
+
+  const referrer = await referrerTarget(event.request);
+  if (!referrer) return null;
+
+  let remote;
+  if (path.startsWith("/_b/")) {
+    // The Kahoot client rewrites its own HTTPS calls to /_b/<host>/<path>.
+    // Resolve that convention before falling back to a page-relative path.
+    const rest = path.slice(4);
+    const slash = rest.indexOf("/");
+    const host = slash === -1 ? rest : rest.slice(0, slash);
+    if (!host || host.indexOf(".") === -1) return null;
+    remote =
+      "https://" +
+      host +
+      (slash === -1 ? "/" : rest.slice(slash)) +
+      url.search;
+  } else {
+    try {
+      remote = new URL(path + url.search, referrer).href;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  if (!allowedHost(remote)) return null;
+  return Response.redirect(proxiedTarget(remote), 307);
 }
 
 function allowedHost(value) {
@@ -94,10 +381,10 @@ async function requestedTarget(request) {
     }
     return null;
   }
-  if (!rest || rest.startsWith("caches/") || /%2f/i.test(rest)) return null;
+  if (!rest || rest.startsWith("caches/")) return null;
 
   try {
-    return dynamic.url.decode(rest);
+    return self.__dynamic.url.decode(url.href);
   } catch (_) {
     return null;
   }
@@ -184,7 +471,9 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(
     (async function () {
       const config = self.__dynamic$config;
-      const target = await requestedTarget(event.request);
+      const target =
+        (await requestedTarget(event.request)) ||
+        targetFromProxyUrl(event.request.url);
       if (target && /^https?:\/\//i.test(target) && !allowedHost(target)) {
         return new Response("This proxy is limited to the configured target.", {
           status: 403,
@@ -209,9 +498,15 @@ self.addEventListener("fetch", (event) => {
       if (assetRedirect) return assetRedirect;
 
       if (await dynamic.route(event)) {
-        const response = await dynamic.fetch(event);
-        return await rewriteTargetHtml(response);
+        return await rewriteTargetResponse(await dynamic.fetch(event), target);
       }
+
+      // Older or third-party code can still ask this origin for a path that
+      // belongs to the target (for example /_b/<host>/... or /icons/...).
+      // Send that request through the proxy prefix instead of letting it hit
+      // the static Pages host.
+      const relativeRedirect = await redirectRelativeTarget(event);
+      if (relativeRedirect) return relativeRedirect;
 
       return await fetch(event.request);
     })()

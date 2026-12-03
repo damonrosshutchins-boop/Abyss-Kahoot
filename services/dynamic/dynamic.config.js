@@ -24,14 +24,12 @@
   }
 
   var base = inferBase();
-  var localHost = /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(
-    (self.location && self.location.hostname) || ""
-  );
+  // Pages cannot host a Bare server, so every origin (including localhost)
+  // uses the deployed Worker. That keeps the local preview on the same
+  // transport as the deployed site, including the page-side WebSocket path.
   var bare =
     self.__ABYSS_BARE__ ||
-    (localHost
-      ? base + "bare/"
-      : "https://abyss-bare.damonrosshutchins.workers.dev/");
+    "https://abyss-bare.damonrosshutchins.workers.dev/";
 
   self.__ABYSS_BASE__ = base;
   self.__ABYSS_BARE__ = bare;
